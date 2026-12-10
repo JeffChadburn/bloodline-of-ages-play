@@ -189,7 +189,7 @@
     var names = await caches.keys();
     var drop = names.filter(function (n) {
       if (n.indexOf("v-") === 0) return n !== "v-" + keepId;
-      if (n.indexOf("enc-") === 0) return n !== "enc-" + keepId;
+      if (n.indexOf("enc-") === 0) return true;
       return false;
     });
     await Promise.all(drop.map(function (n) { return caches.delete(n); }));
@@ -254,43 +254,45 @@
     throw last || new Error("load");
   }
 
-  async function fetchChunkNetwork(url) {
+  // Streaming download: reports bytes as they arrive so progress moves from the first byte.
+  // cache: "no-store" plus the build id in the URL means an old build's chunk can never be reused.
+  async function fetchChunkStream(url, onBytes) {
     var last = null;
     for (var attempt = 0; attempt < 4; attempt++) {
+      var got = 0;
       try {
-        var res = await fetch(url, { cache: "default" });
+        var res = await fetch(url, { cache: "no-store" });
         if (!res.ok) throw new Error("load");
-        return await res.arrayBuffer();
+        if (!res.body || !res.body.getReader) {
+          var whole = await res.arrayBuffer();
+          if (onBytes) onBytes(whole.byteLength);
+          return whole;
+        }
+        var reader = res.body.getReader();
+        var parts = [];
+        while (true) {
+          var r = await reader.read();
+          if (r.done) break;
+          parts.push(r.value);
+          got += r.value.byteLength;
+          if (onBytes) onBytes(r.value.byteLength);
+        }
+        var out = new Uint8Array(got);
+        var off = 0;
+        for (var pi = 0; pi < parts.length; pi++) { out.set(parts[pi], off); off += parts[pi].byteLength; }
+        return out.buffer;
       } catch (e) {
         last = e;
+        if (got && onBytes) onBytes(-got); // a retried chunk must not be counted twice
         await sleep(500 * (attempt + 1));
       }
     }
     throw last || new Error("load");
   }
 
-  async function loadEncryptedChunk(man, index) {
+  async function loadEncryptedChunk(man, index, onBytes) {
     var ch = man.chunks[index];
-    var cacheName = "enc-" + man.id;
-    try {
-      var cache = await caches.open(cacheName);
-      var hit = await cache.match(scopeUrl(ch.u));
-      if (hit) {
-        var cached = await hit.arrayBuffer();
-        if (!ch.n || cached.byteLength === ch.n) return cached;
-      }
-    } catch (e) {}
-    var blob = await fetchChunkNetwork("./" + ch.u);
-    // Cache the ciphertext in the background so a later unlock can skip the network.
-    // Do not block decrypt on this write, and do not copy the 40 MB buffer.
-    try {
-      caches.open(cacheName).then(function (cache2) {
-        return cache2.put(scopeUrl(ch.u), new Response(blob, {
-          headers: { "Content-Type": "application/octet-stream" }
-        }));
-      }).catch(function () {});
-    } catch (e) {}
-    return blob;
+    return fetchChunkStream("./" + ch.u, onBytes);
   }
 
   async function verifyKey(key, man) {
@@ -356,6 +358,8 @@
   };
 
   async function streamToVault(key, man) {
+    setProgress(0);
+    try { await dropStaleCaches(man.id); } catch (e) {}
     var cacheName = "v-" + man.id;
     var cache = await caches.open(cacheName);
     var existing = await cache.keys();
@@ -444,7 +448,7 @@
       while (activeDownloads < DOWNLOAD_CONCURRENCY && nextDownload < man.chunks.length) {
         (function (index) {
           activeDownloads++;
-          inflight[index] = loadEncryptedChunk(man, index).then(function (blob) {
+          inflight[index] = loadEncryptedChunk(man, index, onBytes).then(function (blob) {
             activeDownloads--;
             pumpDownloads();
             return blob;
@@ -456,12 +460,17 @@
         nextDownload++;
       }
     }
+    var lastShown = -1;
+    function onBytes(delta) {
+      downloaded += delta;
+      if (downloaded < 0) downloaded = 0;
+      var pct = totalCipher ? Math.floor(90 * downloaded / totalCipher) : 0;
+      if (pct !== lastShown) { lastShown = pct; setProgress(pct / 100); }
+    }
     pumpDownloads();
 
     for (var i = 0; i < man.chunks.length; i++) {
       var blob = await inflight[i];
-      downloaded += blob.byteLength;
-      if (totalCipher) setProgress(0.9 * downloaded / totalCipher);
       var plain = await decryptChunk(key, b64(man.chunks[i].iv), blob);
       await writer.write(new Uint8Array(plain));
     }
@@ -542,7 +551,7 @@
     btn.disabled = true;
     passEl.disabled = true;
     remEl.disabled = true;
-    setStatus("Unlocking…");
+    setProgress(0);
     start(pass, remEl.checked);
   });
 

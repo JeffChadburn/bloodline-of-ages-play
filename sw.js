@@ -1,7 +1,39 @@
 var live = false;
+var BUILD_ID = "0ccd462ed84b4861";
 self.addEventListener("install", function (e) { self.skipWaiting(); });
 self.addEventListener("activate", function (e) {
-  e.waitUntil(self.clients.claim());
+  e.waitUntil((async function () {
+    await self.clients.claim();
+    // Upgrade clean-up: drop every old ciphertext cache (enc-*) and any vault that is not this build's.
+    try {
+      var names = await caches.keys();
+      await Promise.all(names.map(function (n) {
+        if (n.indexOf("enc-") === 0) return caches.delete(n);
+        if (BUILD_ID && n.indexOf("v-") === 0 && n !== "v-" + BUILD_ID) return caches.delete(n);
+      }));
+    } catch (err) {}
+  })());
+  // Not inside waitUntil: a navigation started while activate is pending would wait for activate (deadlock).
+  (async function () {
+  // If a gate page is still running an older gate script (served from the browser HTTP cache or by
+  // the old worker), reload it once so it runs this build's gate. Pages that already show the
+  // unlocked game are left alone: a gate page is the one whose vault for this build is not complete.
+  try {
+    if (BUILD_ID && !(await vaultHas("__unlock_complete")) ) {
+      var wins = await self.clients.matchAll({ type: "window" });
+      for (var i = 0; i < wins.length; i++) {
+        var w = wins[i];
+        if (typeof w.navigate !== "function") continue;
+        // Reload each gate page at most once per build (marker kept in the sw-live cache).
+        var lc = await caches.open(LIVE_CACHE);
+        var mark = new URL("__gate_reloaded/" + BUILD_ID, self.registration.scope);
+        if (await lc.match(mark)) continue;
+        await lc.put(mark, new Response("1"));
+        try { await w.navigate(w.url); } catch (e3) {}
+      }
+    }
+  } catch (err) {}
+  })();
 });
 self.addEventListener("message", function (e) {
   var d = e.data || {};
@@ -21,6 +53,7 @@ self.addEventListener("message", function (e) {
 // in-memory "live" flag is lost. Remember which page clients were served the unlocked game so their
 // later image / audio / module requests keep working after a restart. Client ids die with the tab.
 var LIVE_CACHE = "sw-live";
+var GATE_CACHE = "gate-shell";
 var seenClients = {};
 function liveKey(id) { return new URL("__live/" + encodeURIComponent(id), self.registration.scope); }
 async function rememberClient(id) {
@@ -74,9 +107,12 @@ function rangeResponse(req, res) {
 async function fromVault(req, rel, ok) {
   if (!live && !ok) return null;
   var names = await caches.keys();
-  var latest = names.filter(function (n) { return n.indexOf("v-") === 0; }).sort().reverse();
-  for (var i = 0; i < latest.length; i++) {
-    var cache = await caches.open(latest[i]);
+  // Serve only the vault for this build (BUILD_ID). Never fall back to an older build's vault.
+  var order = names.filter(function (n) { return n.indexOf("v-") === 0; });
+  if (BUILD_ID) order = order.filter(function (n) { return n === "v-" + BUILD_ID; });
+  else order = order.sort().reverse();
+  for (var i = 0; i < order.length; i++) {
+    var cache = await caches.open(order[i]);
     var url = new URL(rel, self.registration.scope);
     var hit = await cache.match(url, { ignoreSearch: true });
     if (!hit && (rel === "" || rel.endsWith("/"))) {
@@ -108,6 +144,33 @@ self.addEventListener("fetch", function (event) {
       var page = await fromVault(req, "index.html", ok);
       if (page) { await rememberClient(event.resultingClientId); return page; }
     }
+    // Gate page / index: network-first, bypassing the browser HTTP cache (GitHub Pages sends
+    // max-age=600), so a deploy is picked up on the next navigation. Cached copy only if offline.
+    if (req.method === "GET" && (req.mode === "navigate" || rel === "" || rel === "index.html")) {
+      return freshGate(req, rel);
+    }
     return fetch(req);
   })());
 });
+
+async function vaultHas(rel) {
+  try {
+    if (!(await caches.has("v-" + BUILD_ID))) return false;
+    var c = await caches.open("v-" + BUILD_ID);
+    return !!(await c.match(new URL(rel, self.registration.scope), { ignoreSearch: true }));
+  } catch (e) { return false; }
+}
+
+async function freshGate(req, rel) {
+  var key = new URL("index.html", self.registration.scope).href;
+  try {
+    var res = await fetch(req.url, { cache: "no-store", credentials: "same-origin" });
+    if (res && res.ok && (rel === "" || rel === "index.html" || rel.endsWith("/"))) {
+      try { var c = await caches.open(GATE_CACHE); await c.put(key, res.clone()); } catch (e) {}
+    }
+    return res;
+  } catch (err) {
+    try { var c2 = await caches.open(GATE_CACHE); var hit = await c2.match(key); if (hit) return hit; } catch (e) {}
+    throw err;
+  }
+}
