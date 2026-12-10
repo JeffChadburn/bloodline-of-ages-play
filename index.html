@@ -19,6 +19,8 @@
   button { width: 100%; font: inherit; font-weight: 600; padding: .7rem; border: 0; border-radius: 8px; background: #18181b; color: #fff; cursor: pointer; }
   button:disabled { opacity: .6; cursor: default; }
   .err { color: #b91c1c; }
+  progress { width: 100%; height: .55rem; margin: 0 0 .9rem; }
+  progress[hidden] { display: none; }
   @media (prefers-color-scheme: dark) {
     body { background: #09090b; color: #fafafa; }
     form { background: #18181b; border-color: #27272a; }
@@ -34,6 +36,7 @@
 <form id="f" autocomplete="on">
   <h1>This site is private</h1>
   <p id="s">Enter the password to continue.</p>
+  <progress id="pg" max="100" value="0" hidden></progress>
   <input id="p" type="password" name="password" autocomplete="current-password" required autofocus>
   <label><input id="r" type="checkbox"> Remember on this device</label>
   <button type="submit" id="b">Continue</button>
@@ -134,51 +137,62 @@
     return crypto.subtle.decrypt({ name: "AES-GCM", iv: iv }, key, blob);
   }
 
-  function gunzip(buf) {
-    var ds = new DecompressionStream("gzip");
-    var stream = new Blob([buf]).stream().pipeThrough(ds);
-    return new Response(stream).arrayBuffer();
+  function concatBytes(a, b) {
+    if (!a || !a.length) return b ? new Uint8Array(b) : new Uint8Array(0);
+    if (!b || !b.length) return a;
+    var out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    return out;
+  }
+
+  function sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function setProgress(frac) {
+    var pg = document.getElementById("pg");
+    var pct = Math.max(0, Math.min(100, Math.round(frac * 100)));
+    if (pg) {
+      pg.hidden = false;
+      pg.value = pct;
+    }
+    setStatus("Unlocking… " + pct + "%");
   }
 
   function u32(view, off) { return view.getUint32(off, true); }
-
-  function unpack(buf) {
-    var view = new DataView(buf);
-    var magic = new Uint8Array(buf, 0, 8);
-    var expect = [83, 84, 71, 86, 76, 84, 48, 49];
-    for (var i = 0; i < 8; i++) if (magic[i] !== expect[i]) throw new Error("x");
-    if (u32(view, 8) !== 1) throw new Error("x");
-    var count = u32(view, 12);
-    var off = 16;
-    var dec = new TextDecoder();
-    var files = [];
-    for (var n = 0; n < count; n++) {
-      var pathLen = u32(view, off); off += 4;
-      var mimeLen = u32(view, off); off += 4;
-      var dataLen = u32(view, off); off += 4;
-      var rel = dec.decode(new Uint8Array(buf, off, pathLen)); off += pathLen;
-      var mime = dec.decode(new Uint8Array(buf, off, mimeLen)); off += mimeLen;
-      var data = buf.slice(off, off + dataLen); off += dataLen;
-      files.push({ rel: rel, mime: mime, data: data });
-    }
-    return files;
-  }
 
   function scopeUrl(rel) {
     return new URL(rel, new URL("./", location.href));
   }
 
-  async function mount(files, cacheName) {
-    var cache = await caches.open(cacheName);
-    var existing = await cache.keys();
-    await Promise.all(existing.map(function (k) { return cache.delete(k); }));
-    var puts = [];
-    for (var i = 0; i < files.length; i++) {
-      var f = files[i];
-      var headers = { "Content-Type": f.mime, "Cache-Control": "no-store", "Accept-Ranges": "bytes" };
-      puts.push(cache.put(scopeUrl(f.rel), new Response(f.data, { headers: headers })));
+  async function vaultComplete(id) {
+    try {
+      var cache = await caches.open("v-" + id);
+      var hit = await cache.match(scopeUrl("__unlock_complete"));
+      if (!hit) return false;
+      var idx = await cache.match(scopeUrl("index.html"));
+      return !!idx;
+    } catch (e) {
+      return false;
     }
-    await Promise.all(puts);
+  }
+
+  async function markVaultComplete(id) {
+    var cache = await caches.open("v-" + id);
+    await cache.put(scopeUrl("__unlock_complete"), new Response(String(id), {
+      headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" }
+    }));
+  }
+
+  async function dropStaleCaches(keepId) {
+    var names = await caches.keys();
+    var drop = names.filter(function (n) {
+      if (n.indexOf("v-") === 0) return n !== "v-" + keepId;
+      if (n.indexOf("enc-") === 0) return n !== "enc-" + keepId;
+      return false;
+    });
+    await Promise.all(drop.map(function (n) { return caches.delete(n); }));
   }
 
   function postSW(msg) {
@@ -186,7 +200,7 @@
       var ctl = navigator.serviceWorker && navigator.serviceWorker.controller;
       if (!ctl) { reject(new Error("x")); return; }
       var ch = new MessageChannel();
-      var t = setTimeout(function () { reject(new Error("x")); }, 4000);
+      var t = setTimeout(function () { reject(new Error("x")); }, 15000);
       ch.port1.onmessage = function () { clearTimeout(t); resolve(); };
       ctl.postMessage(msg, [ch.port2]);
     });
@@ -202,7 +216,7 @@
         var done = false;
         function finish() { if (done) return; done = true; resolve(); }
         navigator.serviceWorker.addEventListener("controllerchange", finish, { once: true });
-        setTimeout(finish, 2500);
+        setTimeout(finish, 8000);
       });
     }
     if (!navigator.serviceWorker.controller) throw new Error("x");
@@ -210,41 +224,81 @@
 
   async function goLiveAndReload(id) {
     sessionStorage.setItem("u", id);
-    await ensureWorker();
-    await postSW({ t: "unlock" });
-    location.reload();
-  }
-
-  async function dropVaults() {
-    var names = await caches.keys();
-    await Promise.all(names.filter(function (n) { return n.indexOf("v-") === 0; }).map(function (n) { return caches.delete(n); }));
+    var last = null;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        await ensureWorker();
+        await postSW({ t: "unlock" });
+        location.reload();
+        return;
+      } catch (e) {
+        last = e;
+        await sleep(400 * (attempt + 1));
+      }
+    }
+    throw last || new Error("x");
   }
 
   async function loadManifest() {
-    var res = await fetch("./m.json", { cache: "no-store" });
-    if (!res.ok) throw new Error("load");
-    return res.json();
+    var last = null;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        var res = await fetch("./m.json", { cache: "no-store" });
+        if (!res.ok) throw new Error("load");
+        return await res.json();
+      } catch (e) {
+        last = e;
+        await sleep(300 * (attempt + 1));
+      }
+    }
+    throw last || new Error("load");
   }
 
-  async function unlockWithKey(key, man, remember) {
-    var parts = [];
-    for (var i = 0; i < man.chunks.length; i++) {
-      var ch = man.chunks[i];
-      var res = await fetch("./" + ch.u, { cache: "no-store" });
-      if (!res.ok) throw new Error("load");
-      var blob = await res.arrayBuffer();
-      var plain = await decryptChunk(key, b64(ch.iv), blob);
-      parts.push(plain);
+  async function fetchChunkNetwork(url) {
+    var last = null;
+    for (var attempt = 0; attempt < 4; attempt++) {
+      try {
+        var res = await fetch(url, { cache: "default" });
+        if (!res.ok) throw new Error("load");
+        return await res.arrayBuffer();
+      } catch (e) {
+        last = e;
+        await sleep(500 * (attempt + 1));
+      }
     }
-    var total = 0;
-    for (var j = 0; j < parts.length; j++) total += parts[j].byteLength;
-    var gz = new Uint8Array(total);
-    var o = 0;
-    for (var k = 0; k < parts.length; k++) { gz.set(new Uint8Array(parts[k]), o); o += parts[k].byteLength; }
-    var packed = await gunzip(gz);
-    var files = unpack(packed);
-    var cacheName = "v-" + man.id;
-    await mount(files, cacheName);
+    throw last || new Error("load");
+  }
+
+  async function loadEncryptedChunk(man, index) {
+    var ch = man.chunks[index];
+    var cacheName = "enc-" + man.id;
+    try {
+      var cache = await caches.open(cacheName);
+      var hit = await cache.match(scopeUrl(ch.u));
+      if (hit) {
+        var cached = await hit.arrayBuffer();
+        if (!ch.n || cached.byteLength === ch.n) return cached;
+      }
+    } catch (e) {}
+    var blob = await fetchChunkNetwork("./" + ch.u);
+    // Cache the ciphertext in the background so a later unlock can skip the network.
+    // Do not block decrypt on this write, and do not copy the 40 MB buffer.
+    try {
+      caches.open(cacheName).then(function (cache2) {
+        return cache2.put(scopeUrl(ch.u), new Response(blob, {
+          headers: { "Content-Type": "application/octet-stream" }
+        }));
+      }).catch(function () {});
+    } catch (e) {}
+    return blob;
+  }
+
+  async function verifyKey(key, man) {
+    var blob = await loadEncryptedChunk(man, 0);
+    await decryptChunk(key, b64(man.chunks[0].iv), blob);
+  }
+
+  async function rememberKey(key, man, remember) {
     if (remember) {
       try {
         var raw = await crypto.subtle.exportKey("raw", key);
@@ -253,6 +307,183 @@
     } else {
       try { await idbDel("cur"); } catch (e) {}
     }
+  }
+
+  function ByteQueue() {
+    this.parts = [];
+    this.size = 0;
+  }
+  ByteQueue.prototype.push = function (u8) {
+    if (!u8 || !u8.length) return;
+    this.parts.push(u8);
+    this.size += u8.length;
+  };
+  ByteQueue.prototype.peek = function (n) {
+    if (this.size < n) return null;
+    if (this.parts.length === 1 && this.parts[0].length >= n) return this.parts[0].subarray(0, n);
+    var out = new Uint8Array(n);
+    var got = 0;
+    for (var i = 0; i < this.parts.length && got < n; i++) {
+      var part = this.parts[i];
+      var take = Math.min(part.length, n - got);
+      out.set(part.subarray(0, take), got);
+      got += take;
+    }
+    return out;
+  };
+  ByteQueue.prototype.drop = function (n) {
+    while (n > 0 && this.parts.length) {
+      var part = this.parts[0];
+      if (part.length <= n) {
+        n -= part.length;
+        this.size -= part.length;
+        this.parts.shift();
+      } else {
+        this.parts[0] = part.subarray(n);
+        this.size -= n;
+        n = 0;
+      }
+    }
+  };
+  ByteQueue.prototype.take = function (n) {
+    var out = this.peek(n);
+    if (!out) return null;
+    // peek may return a view; copy only if we are about to drop overlapping storage.
+    var copy = new Uint8Array(out.length);
+    copy.set(out);
+    this.drop(n);
+    return copy;
+  };
+
+  async function streamToVault(key, man) {
+    var cacheName = "v-" + man.id;
+    var cache = await caches.open(cacheName);
+    var existing = await cache.keys();
+    await Promise.all(existing.map(function (k) { return cache.delete(k); }));
+
+    var ds = new DecompressionStream("gzip");
+    var writer = ds.writable.getWriter();
+    var reader = ds.readable.getReader();
+
+    var q = new ByteQueue();
+    var headerDone = false;
+    var expectedFiles = 0;
+    var filesSeen = 0;
+    var fileState = null;
+    var dec = new TextDecoder();
+
+    var totalCipher = 0;
+    for (var ci = 0; ci < man.chunks.length; ci++) totalCipher += man.chunks[ci].n || 0;
+    var downloaded = 0;
+
+    var puts = [];
+    function putFile(rel, mime, data) {
+      var headers = {
+        "Content-Type": mime || "application/octet-stream",
+        "Cache-Control": "no-store",
+        "Accept-Ranges": "bytes"
+      };
+      puts.push(cache.put(scopeUrl(rel), new Response(data, { headers: headers })));
+    }
+
+    async function drainParser() {
+      if (!headerDone) {
+        if (q.size < 16) return;
+        var header = q.peek(16);
+        var expect = [83, 84, 71, 86, 76, 84, 48, 49];
+        for (var i = 0; i < 8; i++) if (header[i] !== expect[i]) throw new Error("x");
+        var hv = new DataView(header.buffer, header.byteOffset, header.byteLength);
+        if (u32(hv, 8) !== 1) throw new Error("x");
+        expectedFiles = u32(hv, 12);
+        headerDone = true;
+        q.drop(16);
+      }
+      while (filesSeen < expectedFiles) {
+        if (!fileState) {
+          if (q.size < 12) break;
+          var lens = q.peek(12);
+          var lv = new DataView(lens.buffer, lens.byteOffset, lens.byteLength);
+          fileState = {
+            pathLen: u32(lv, 0),
+            mimeLen: u32(lv, 4),
+            dataLen: u32(lv, 8)
+          };
+          q.drop(12);
+        }
+        var need = fileState.pathLen + fileState.mimeLen + fileState.dataLen;
+        if (q.size < need) break;
+        var rel = dec.decode(q.take(fileState.pathLen));
+        var mime = dec.decode(q.take(fileState.mimeLen));
+        var data = q.take(fileState.dataLen);
+        fileState = null;
+        filesSeen++;
+        putFile(rel, mime, data);
+      }
+    }
+
+    var readerError = null;
+    var readerTask = (async function () {
+      try {
+        while (true) {
+          var r = await reader.read();
+          if (r.done) break;
+          q.push(r.value);
+          await drainParser();
+        }
+        await drainParser();
+      } catch (e) {
+        readerError = e;
+      }
+    })();
+
+    var inflight = new Array(man.chunks.length);
+    var nextDownload = 0;
+    var activeDownloads = 0;
+    var DOWNLOAD_CONCURRENCY = 3;
+    function pumpDownloads() {
+      while (activeDownloads < DOWNLOAD_CONCURRENCY && nextDownload < man.chunks.length) {
+        (function (index) {
+          activeDownloads++;
+          inflight[index] = loadEncryptedChunk(man, index).then(function (blob) {
+            activeDownloads--;
+            pumpDownloads();
+            return blob;
+          }, function (err) {
+            activeDownloads--;
+            throw err;
+          });
+        })(nextDownload);
+        nextDownload++;
+      }
+    }
+    pumpDownloads();
+
+    for (var i = 0; i < man.chunks.length; i++) {
+      var blob = await inflight[i];
+      downloaded += blob.byteLength;
+      if (totalCipher) setProgress(0.9 * downloaded / totalCipher);
+      var plain = await decryptChunk(key, b64(man.chunks[i].iv), blob);
+      await writer.write(new Uint8Array(plain));
+    }
+    await writer.close();
+    await readerTask;
+    if (readerError) throw readerError;
+    if (!headerDone || filesSeen !== expectedFiles || fileState) throw new Error("x");
+    await Promise.all(puts);
+    await markVaultComplete(man.id);
+    setProgress(1);
+  }
+
+  async function unlockWithKey(key, man, remember) {
+    if (await vaultComplete(man.id)) {
+      setStatus("Unlocking…");
+      await verifyKey(key, man);
+      await rememberKey(key, man, remember);
+      await goLiveAndReload(man.id);
+      return;
+    }
+    await streamToVault(key, man);
+    await rememberKey(key, man, remember);
     await goLiveAndReload(man.id);
   }
 
@@ -285,7 +516,7 @@
     busy = true;
     try {
       var key = await crypto.subtle.importKey("raw", rec.k, { name: "AES-GCM" }, true, ["decrypt"]);
-      await unlockWithKey(key, man, false);
+      await unlockWithKey(key, man, true);
       return true;
     } catch (e) {
       await idbDel("cur");
@@ -319,30 +550,46 @@
     var man;
     try { man = await loadManifest(); }
     catch (e) { return; }
+    try { await dropStaleCaches(man.id); } catch (e) {}
     var sid = null;
     try { sid = sessionStorage.getItem("u"); } catch (e) {}
-    if (sid === man.id) {
+    if (sid === man.id && await vaultComplete(man.id)) {
+      setStatus("Unlocking…");
+      btn.disabled = true;
+      passEl.disabled = true;
+      remEl.disabled = true;
+      busy = true;
       try {
-        var cache = await caches.open("v-" + man.id);
-        var hit = await cache.match(scopeUrl("index.html"));
-        if (hit) {
-          setStatus("Unlocking…");
-          btn.disabled = true;
-          passEl.disabled = true;
-          remEl.disabled = true;
-          busy = true;
-          await goLiveAndReload(man.id);
-          return;
-        }
-      } catch (e) {}
+        await goLiveAndReload(man.id);
+        return;
+      } catch (e) {
+        busy = false;
+        btn.disabled = false;
+        passEl.disabled = false;
+        remEl.disabled = false;
+      }
     }
     var rec = null;
     try { rec = await idbGet("cur"); } catch (e) {}
-    if (!(rec && rec.id === man.id && rec.k)) {
-      try { await dropVaults(); } catch (e) {}
+    if (rec && rec.id === man.id && rec.k && await vaultComplete(man.id)) {
+      setStatus("Unlocking…");
+      btn.disabled = true;
+      passEl.disabled = true;
+      remEl.disabled = true;
+      busy = true;
+      try {
+        await goLiveAndReload(man.id);
+        return;
+      } catch (e) {
+        busy = false;
+        btn.disabled = false;
+        passEl.disabled = false;
+        remEl.disabled = false;
+      }
     }
     await tryRemembered();
   }
+  boot();
   boot();
 })();
 </script>
