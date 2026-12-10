@@ -51,6 +51,18 @@
   var btn = document.getElementById("b");
   var busy = false;
 
+  // A room link (?room=CODE#k=SECRET) opened here must survive the unlock and the service-worker reload. Keep the room code (10 letters)
+  // and the signalling secret in this tab's sessionStorage before anything else runs (the game does the same before it tidies the address
+  // bar). No network is used and nothing is logged.
+  try {
+    var qp = new URLSearchParams(location.search), hp = new URLSearchParams(String(location.hash || "").replace(/^#/, "")), rm = qp.get("room"), rk = hp.get("k") || qp.get("k");
+    if (rm && rk && /^[A-Za-z]{10}$/.test(rm) && /^[A-Za-z0-9_-]{22,64}$/.test(rk)) {
+      sessionStorage.setItem("bloodline-room-link", rm.toUpperCase());
+      sessionStorage.setItem("bloodline-room-secret", rk);
+      statusEl.textContent = "Enter the password to join the room.";
+    }
+  } catch (e) {}
+
   function setStatus(msg, err) {
     statusEl.textContent = msg;
     statusEl.className = err ? "err" : "";

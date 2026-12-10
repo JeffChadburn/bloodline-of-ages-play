@@ -1,5 +1,5 @@
 var live = false;
-var BUILD_ID = "0ccd462ed84b4861";
+var BUILD_ID = "2748a292271798f6";
 self.addEventListener("install", function (e) { self.skipWaiting(); });
 self.addEventListener("activate", function (e) {
   e.waitUntil((async function () {
