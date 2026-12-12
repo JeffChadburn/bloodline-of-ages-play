@@ -50,6 +50,8 @@
   var remEl = document.getElementById("r");
   var btn = document.getElementById("b");
   var busy = false;
+  var GATE_ID = "2ee5a3acdbe23e40";
+  var reloading = false;
 
   // A room link (?room=CODE#k=SECRET) opened here must survive the unlock and the service-worker reload. Keep the room code (10 letters)
   // and the signalling secret in this tab's sessionStorage before anything else runs (the game does the same before it tidies the address
@@ -241,6 +243,8 @@
       try {
         await ensureWorker();
         await postSW({ t: "unlock" });
+        if (reloading) return;
+        reloading = true;
         location.reload();
         return;
       } catch (e) {
@@ -307,7 +311,13 @@
     return fetchChunkStream("./" + ch.u, onBytes);
   }
 
+  // Instant password check: a tiny AES-GCM blob under the same key (man.chk) so a wrong password fails before any 6 MB chunk is
+  // downloaded. Older manifests without chk fall back to decrypting chunk 0.
   async function verifyKey(key, man) {
+    if (man.chk && man.chk.iv && man.chk.b) {
+      await decryptChunk(key, b64(man.chk.iv), b64(man.chk.b));
+      return;
+    }
     var blob = await loadEncryptedChunk(man, 0);
     await decryptChunk(key, b64(man.chunks[0].iv), blob);
   }
@@ -393,13 +403,22 @@
     var downloaded = 0;
 
     var puts = [];
+    var activePuts = new Set();
+    var pendingBytes = 0;
+    var PUT_BUDGET = 96 * 1024 * 1024; // decrypted bytes waiting on CacheStorage writes; the parser waits above this
     function putFile(rel, mime, data) {
       var headers = {
         "Content-Type": mime || "application/octet-stream",
         "Cache-Control": "no-store",
         "Accept-Ranges": "bytes"
       };
-      puts.push(cache.put(scopeUrl(rel), new Response(data, { headers: headers })));
+      var p = cache.put(scopeUrl(rel), new Response(data, { headers: headers }));
+      var len = data.length;
+      pendingBytes += len;
+      activePuts.add(p);
+      var done = function () { pendingBytes -= len; activePuts.delete(p); };
+      p.then(done, done);
+      puts.push(p);
     }
 
     async function drainParser() {
@@ -434,6 +453,7 @@
         fileState = null;
         filesSeen++;
         putFile(rel, mime, data);
+        while (pendingBytes > PUT_BUDGET && activePuts.size) await Promise.race(Array.from(activePuts).map(function (q) { return q.then(null, function () {}); }));
       }
     }
 
@@ -455,9 +475,11 @@
     var inflight = new Array(man.chunks.length);
     var nextDownload = 0;
     var activeDownloads = 0;
-    var DOWNLOAD_CONCURRENCY = 3;
+    var DOWNLOAD_CONCURRENCY = 6;
+    var DOWNLOAD_WINDOW = 10; // never run more than this many chunks ahead of the decrypt/unpack position (bounded memory)
+    var consumed = 0;
     function pumpDownloads() {
-      while (activeDownloads < DOWNLOAD_CONCURRENCY && nextDownload < man.chunks.length) {
+      while (activeDownloads < DOWNLOAD_CONCURRENCY && nextDownload < man.chunks.length && nextDownload < consumed + DOWNLOAD_WINDOW) {
         (function (index) {
           activeDownloads++;
           inflight[index] = loadEncryptedChunk(man, index, onBytes).then(function (blob) {
@@ -485,6 +507,8 @@
       var blob = await inflight[i];
       var plain = await decryptChunk(key, b64(man.chunks[i].iv), blob);
       await writer.write(new Uint8Array(plain));
+      consumed = i + 1;
+      pumpDownloads();
     }
     await writer.close();
     await readerTask;
@@ -496,14 +520,10 @@
   }
 
   async function unlockWithKey(key, man, remember) {
-    if (await vaultComplete(man.id)) {
-      setStatus("Unlocking…");
-      await verifyKey(key, man);
-      await rememberKey(key, man, remember);
-      await goLiveAndReload(man.id);
-      return;
-    }
-    await streamToVault(key, man);
+    // Verify first (instant with chk): a wrong password never starts the big download.
+    await verifyKey(key, man);
+    if (await vaultComplete(man.id)) setStatus("Unlocking…");
+    else await streamToVault(key, man);
     await rememberKey(key, man, remember);
     await goLiveAndReload(man.id);
   }
@@ -522,10 +542,11 @@
     }
   }
 
-  async function tryRemembered() {
-    var man;
-    try { man = await loadManifest(); }
-    catch (e) { return false; }
+  async function tryRemembered(man) {
+    if (!man) {
+      try { man = await loadManifest(); }
+      catch (e) { return false; }
+    }
     var rec;
     try { rec = await idbGet("cur"); }
     catch (e) { return false; }
@@ -571,6 +592,18 @@
     var man;
     try { man = await loadManifest(); }
     catch (e) { return; }
+    // A gate page served from the browser HTTP cache by an older deploy: reload it once (the service worker no longer navigates
+    // open pages behind the user's back). Once per build id per tab, so it can never loop.
+    if (GATE_ID && man.id !== GATE_ID) {
+      var gr = null;
+      try { gr = sessionStorage.getItem("gr"); } catch (e) {}
+      if (gr !== man.id) {
+        try { sessionStorage.setItem("gr", man.id); } catch (e) {}
+        reloading = true;
+        location.reload();
+        return;
+      }
+    }
     try { await dropStaleCaches(man.id); } catch (e) {}
     var sid = null;
     try { sid = sessionStorage.getItem("u"); } catch (e) {}
@@ -608,9 +641,8 @@
         remEl.disabled = false;
       }
     }
-    await tryRemembered();
+    await tryRemembered(man);
   }
-  boot();
   boot();
 })();
 </script>

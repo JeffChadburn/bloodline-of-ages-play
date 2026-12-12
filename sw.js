@@ -1,10 +1,14 @@
+// Service worker template for the password-gated play site (tools/encrypt-play.mjs fills in 2ee5a3acdbe23e40).
+// Plain ES5-style JS so it runs on every browser the game supports. Public file: no game names or paths in here.
 var live = false;
-var BUILD_ID = "5217e63035f79e02";
+var BUILD_ID = "2ee5a3acdbe23e40";
+var lockedByMessage = false;
 self.addEventListener("install", function (e) { self.skipWaiting(); });
 self.addEventListener("activate", function (e) {
+  // BC-25: activation only claims clients and cleans old caches. It never navigates an open page (the old gate-reload could fire in
+  // the middle of an unlock); a stale gate page now reloads itself once, from the gate script, only when its build id is out of date.
   e.waitUntil((async function () {
     await self.clients.claim();
-    // Upgrade clean-up: drop every old ciphertext cache (enc-*) and any vault that is not this build's.
     try {
       var names = await caches.keys();
       await Promise.all(names.map(function (n) {
@@ -13,56 +17,84 @@ self.addEventListener("activate", function (e) {
       }));
     } catch (err) {}
   })());
-  // Not inside waitUntil: a navigation started while activate is pending would wait for activate (deadlock).
-  (async function () {
-  // If a gate page is still running an older gate script (served from the browser HTTP cache or by
-  // the old worker), reload it once so it runs this build's gate. Pages that already show the
-  // unlocked game are left alone: a gate page is the one whose vault for this build is not complete.
-  try {
-    if (BUILD_ID && !(await vaultHas("__unlock_complete")) ) {
-      var wins = await self.clients.matchAll({ type: "window" });
-      for (var i = 0; i < wins.length; i++) {
-        var w = wins[i];
-        if (typeof w.navigate !== "function") continue;
-        // Reload each gate page at most once per build (marker kept in the sw-live cache).
-        var lc = await caches.open(LIVE_CACHE);
-        var mark = new URL("__gate_reloaded/" + BUILD_ID, self.registration.scope);
-        if (await lc.match(mark)) continue;
-        await lc.put(mark, new Response("1"));
-        try { await w.navigate(w.url); } catch (e3) {}
-      }
-    }
-  } catch (err) {}
-  })();
 });
 self.addEventListener("message", function (e) {
   var d = e.data || {};
   if (d.t === "skip") self.skipWaiting();
   if (d.t === "unlock") {
     live = true;
+    lockedByMessage = false;
+    vaultP = null;
+    mediaMemo.clear();
     if (e.ports && e.ports[0]) e.ports[0].postMessage({ ok: 1 });
   }
   if (d.t === "lock") {
     live = false;
+    lockedByMessage = true;
+    remembered = false;
+    vaultP = null;
+    mediaMemo.clear();
     caches.delete(LIVE_CACHE).catch(function () {});
+    liveClients.clear();
     if (e.ports && e.ports[0]) e.ports[0].postMessage({ ok: 1 });
   }
 });
 
-// The browser stops an idle worker at any time (about 30 s on Chrome, sooner on iOS) and the
-// in-memory "live" flag is lost. Remember which page clients were served the unlocked game so their
-// later image / audio / module requests keep working after a restart. Client ids die with the tab.
+// The browser stops an idle worker at any time (about 30 s on Chrome, sooner on iOS) and the in-memory "live" flag is lost.
+// Remember which page clients were served the unlocked game so their later image / audio / module requests keep working after a
+// restart. Client ids die with the tab. A tiny in-memory set avoids a CacheStorage read on every subresource request.
 var LIVE_CACHE = "sw-live";
 var GATE_CACHE = "gate-shell";
 var seenClients = {};
+var liveClients = new Set();
 function liveKey(id) { return new URL("__live/" + encodeURIComponent(id), self.registration.scope); }
 async function rememberClient(id) {
   if (!id) return;
+  liveClients.add(id);
   try { var c = await caches.open(LIVE_CACHE); await c.put(liveKey(id), new Response("1")); } catch (e) {}
 }
 async function isLiveClient(id) {
   if (!id) return false;
-  try { var c = await caches.open(LIVE_CACHE); return !!(await c.match(liveKey(id))); } catch (e) { return false; }
+  if (liveClients.has(id)) return true;
+  try {
+    var c = await caches.open(LIVE_CACHE);
+    if (await c.match(liveKey(id))) { liveClients.add(id); return true; }
+  } catch (e) {}
+  return false;
+}
+
+// "Remember on this device": the gate stored the derived key (never the password) in IndexedDB for this build. Same rule the gate
+// page itself applies (key present for this build id AND a complete vault), now answered by the worker so a remembered device goes
+// straight to the game on navigation: no gate page, no second load, no reload.
+var remembered = false;
+function idbCur() {
+  return new Promise(function (resolve) {
+    if (typeof indexedDB === "undefined") { resolve(null); return; }
+    var r;
+    try { r = indexedDB.open("k1", 1); } catch (e) { resolve(null); return; }
+    r.onupgradeneeded = function () { var db = r.result; if (!db.objectStoreNames.contains("k")) db.createObjectStore("k"); };
+    r.onerror = function () { resolve(null); };
+    r.onsuccess = function () {
+      var db = r.result;
+      try {
+        var q = db.transaction("k", "readonly").objectStore("k").get("cur");
+        q.onsuccess = function () { try { db.close(); } catch (e) {} resolve(q.result || null); };
+        q.onerror = function () { try { db.close(); } catch (e) {} resolve(null); };
+      } catch (e) { try { db.close(); } catch (e2) {} resolve(null); }
+    };
+  });
+}
+async function rememberedUnlock() {
+  if (remembered) return true;
+  if (lockedByMessage || !BUILD_ID) return false;
+  try {
+    var rec = await idbCur();
+    if (!rec || rec.id !== BUILD_ID || !rec.k) return false;
+    if (!(await vaultHas("__unlock_complete"))) return false;
+    remembered = true;
+    live = true;
+    return true;
+  } catch (e) { return false; }
 }
 
 function scopePath() {
@@ -82,50 +114,111 @@ function isReserved(rel) {
   return false;
 }
 
-function rangeResponse(req, res) {
-  var hdr = req.headers.get("Range");
-  if (!hdr || !res || !res.ok) return res;
-  return res.arrayBuffer().then(function (buf) {
-    var m = /^bytes=(\d*)-(\d*)$/.exec(hdr);
-    if (!m) return new Response(buf, { status: res.status, headers: res.headers });
-    var size = buf.byteLength;
-    var start = m[1] ? parseInt(m[1], 10) : 0;
-    var end = m[2] ? parseInt(m[2], 10) : size - 1;
-    if (isNaN(start) || isNaN(end) || start < 0 || start >= size) {
-      return new Response(null, { status: 416, headers: { "Content-Range": "bytes */" + size } });
-    }
-    end = Math.min(end, size - 1);
-    var slice = buf.slice(start, end + 1);
-    var headers = new Headers(res.headers);
-    headers.set("Content-Range", "bytes " + start + "-" + end + "/" + size);
-    headers.set("Content-Length", String(slice.byteLength));
-    headers.set("Accept-Ranges", "bytes");
-    return new Response(slice, { status: 206, headers: headers });
-  });
+// The admin folder never exists on the play site. Answer 404 here, for every method and every spelling (case, percent-encoding),
+// so the navigation fallback below can never hand it the game page.
+function isAdminPath(rel) {
+  if (!rel) return false;
+  var d = rel;
+  try { d = decodeURIComponent(rel); } catch (e) {}
+  var segs = d.split(/[\/\\]/);
+  for (var i = 0; i < segs.length; i++) if (segs[i].trim().toLowerCase() === ".admin") return true;
+  return false;
+}
+function notFound() {
+  return new Response("Not found", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+}
+
+// ---- vault access -------------------------------------------------------------------------------------------------------
+// One cache handle per worker life (was caches.keys() + caches.open() on every request) and EXACT key lookups. The old
+// ignoreSearch match scans every entry of the cache (about 4,700 files) on each request, which made the game's hundreds of asset
+// requests quadratic. The key is built from the path only, so a ?v=1 query still finds the same entry.
+var vaultP = null;
+function vault() {
+  if (!vaultP) vaultP = caches.open("v-" + BUILD_ID);
+  return vaultP;
+}
+async function vaultGet(rel) {
+  var c = await vault();
+  var url = new URL(rel === "" ? "index.html" : rel, self.registration.scope).href;
+  var hit = await c.match(url);
+  if (!hit && rel.endsWith("/")) hit = await c.match(new URL("index.html", self.registration.scope).href);
+  return hit || null;
+}
+async function vaultHas(rel) {
+  try {
+    if (!(await caches.has("v-" + BUILD_ID))) return false;
+    var c = await vault();
+    return !!(await c.match(new URL(rel, self.registration.scope).href));
+  } catch (e) { return false; }
+}
+
+// ---- Range serving ------------------------------------------------------------------------------------------------------
+// Browsers stream video with many Range requests (head, then the moov tail, then seeks). The vault already holds the decrypted file,
+// so the cost is only how we slice it. Old code: response.arrayBuffer() of the WHOLE file (26.7 MB for the trailer) for every
+// request. Now: the file's Blob is taken once per worker life (single-flight: concurrent requests share one promise, so the body is
+// never read twice) and each Range is blob.slice(start, end + 1), a lazy view that costs microseconds. Small LRU so memory stays bounded.
+var mediaMemo = new Map();
+var MEDIA_MEMO_MAX = 4;
+function mediaFor(rel) {
+  var p = mediaMemo.get(rel);
+  if (p) { mediaMemo.delete(rel); mediaMemo.set(rel, p); return p; }
+  p = (async function () {
+    var hit = await vaultGet(rel);
+    if (!hit) return null;
+    var blob = await hit.blob();
+    return { blob: blob, type: hit.headers.get("Content-Type") || blob.type || "application/octet-stream" };
+  })();
+  mediaMemo.set(rel, p);
+  p.then(function (m) { if (!m) mediaMemo.delete(rel); }, function () { mediaMemo.delete(rel); });
+  while (mediaMemo.size > MEDIA_MEMO_MAX) mediaMemo.delete(mediaMemo.keys().next().value);
+  return p;
+}
+function parseRange(h, size) {
+  var m = /^bytes=(\d*)-(\d*)$/.exec(String(h).trim());
+  if (!m || (m[1] === "" && m[2] === "")) return { full: true };
+  var s, e;
+  if (m[1] === "") {
+    var n = parseInt(m[2], 10);
+    if (!(n > 0)) return { bad: true };
+    s = Math.max(0, size - n);
+    e = size - 1;
+  } else {
+    s = parseInt(m[1], 10);
+    e = m[2] === "" ? size - 1 : parseInt(m[2], 10);
+    if (s >= size) return { bad: true };
+    if (e < s) return { full: true };
+    e = Math.min(e, size - 1);
+  }
+  return { s: s, e: e };
+}
+async function serveRange(req, rel) {
+  var m = await mediaFor(rel);
+  if (!m) return null;
+  var size = m.blob.size;
+  var r = parseRange(req.headers.get("Range"), size);
+  var headers = new Headers({ "Content-Type": m.type, "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
+  if (r.bad) {
+    headers.set("Content-Range", "bytes */" + size);
+    return new Response(null, { status: 416, headers: headers });
+  }
+  if (r.full) {
+    headers.set("Content-Length", String(size));
+    return new Response(m.blob, { status: 200, headers: headers });
+  }
+  headers.set("Content-Range", "bytes " + r.s + "-" + r.e + "/" + size);
+  headers.set("Content-Length", String(r.e - r.s + 1));
+  return new Response(m.blob.slice(r.s, r.e + 1, m.type), { status: 206, headers: headers });
 }
 
 async function fromVault(req, rel, ok) {
-  if (!live && !ok) return null;
-  var names = await caches.keys();
-  // Serve only the vault for this build (BUILD_ID). Never fall back to an older build's vault.
-  var order = names.filter(function (n) { return n.indexOf("v-") === 0; });
-  if (BUILD_ID) order = order.filter(function (n) { return n === "v-" + BUILD_ID; });
-  else order = order.sort().reverse();
-  for (var i = 0; i < order.length; i++) {
-    var cache = await caches.open(order[i]);
-    var url = new URL(rel, self.registration.scope);
-    var hit = await cache.match(url, { ignoreSearch: true });
-    if (!hit && (rel === "" || rel.endsWith("/"))) {
-      hit = await cache.match(new URL("index.html", self.registration.scope), { ignoreSearch: true });
-    }
-    if (hit) {
-      if (req.headers.has("Range")) return rangeResponse(req, hit);
-      var headers = new Headers(hit.headers);
-      headers.set("Accept-Ranges", "bytes");
-      return new Response(hit.body, { status: hit.status, headers: headers });
-    }
+  if (!ok) return null;
+  if (req.headers.has("Range")) {
+    var ranged = await serveRange(req, rel);
+    if (ranged) return ranged;
+    if (rel.endsWith("/") || rel === "") return serveRange(req, "index.html");
+    return null;
   }
-  return null;
+  return vaultGet(rel);
 }
 
 self.addEventListener("fetch", function (event) {
@@ -134,31 +227,29 @@ self.addEventListener("fetch", function (event) {
   if (url.origin !== self.location.origin) return;
   var rel = relPath(req.url);
   if (rel == null) return;
+  if (isAdminPath(rel)) { event.respondWith(notFound()); return; }
   if (isReserved(rel)) return;
-  event.respondWith((async function () {
-    var ok = live || (req.mode !== "navigate" && await isLiveClient(event.clientId));
-    if (live && event.clientId && !seenClients[event.clientId]) { seenClients[event.clientId] = 1; await rememberClient(event.clientId); } // no resultingClientId (older Safari)
-    var hit = await fromVault(req, rel, ok);
-    if (hit) { if (req.mode === "navigate") await rememberClient(event.resultingClientId); return hit; }
-    if (req.mode === "navigate") {
-      var page = await fromVault(req, "index.html", ok);
-      if (page) { await rememberClient(event.resultingClientId); return page; }
-    }
-    // Gate page / index: network-first, bypassing the browser HTTP cache (GitHub Pages sends
-    // max-age=600), so a deploy is picked up on the next navigation. Cached copy only if offline.
-    if (req.method === "GET" && (req.mode === "navigate" || rel === "" || rel === "index.html")) {
-      return freshGate(req, rel);
-    }
-    return fetch(req);
-  })());
+  event.respondWith(handle(event, req, rel));
 });
 
-async function vaultHas(rel) {
-  try {
-    if (!(await caches.has("v-" + BUILD_ID))) return false;
-    var c = await caches.open("v-" + BUILD_ID);
-    return !!(await c.match(new URL(rel, self.registration.scope), { ignoreSearch: true }));
-  } catch (e) { return false; }
+async function handle(event, req, rel) {
+  var nav = req.mode === "navigate";
+  var ok = live;
+  if (!ok && nav) ok = await rememberedUnlock();
+  if (!ok && !nav) ok = await isLiveClient(event.clientId);
+  if (live && event.clientId && !seenClients[event.clientId]) { seenClients[event.clientId] = 1; await rememberClient(event.clientId); } // no resultingClientId (older Safari)
+  var hit = await fromVault(req, rel, ok);
+  if (hit) { if (nav) await rememberClient(event.resultingClientId); return hit; }
+  if (nav) {
+    var page = await fromVault(req, "index.html", ok);
+    if (page) { await rememberClient(event.resultingClientId); return page; }
+  }
+  // Gate page / index: network-first, bypassing the browser HTTP cache (GitHub Pages sends max-age=600), so a deploy is picked up
+  // on the next navigation. Cached copy only if offline.
+  if (req.method === "GET" && (nav || rel === "" || rel === "index.html")) {
+    return freshGate(req, rel);
+  }
+  return fetch(req);
 }
 
 async function freshGate(req, rel) {
