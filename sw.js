@@ -1,7 +1,7 @@
-// Service worker template for the password-gated play site (tools/encrypt-play.mjs fills in 2ee5a3acdbe23e40).
+// Service worker template for the password-gated play site (tools/encrypt-play.mjs fills in caa19608194ccba1).
 // Plain ES5-style JS so it runs on every browser the game supports. Public file: no game names or paths in here.
 var live = false;
-var BUILD_ID = "2ee5a3acdbe23e40";
+var BUILD_ID = "caa19608194ccba1";
 var lockedByMessage = false;
 self.addEventListener("install", function (e) { self.skipWaiting(); });
 self.addEventListener("activate", function (e) {
@@ -46,12 +46,21 @@ self.addEventListener("message", function (e) {
 var LIVE_CACHE = "sw-live";
 var GATE_CACHE = "gate-shell";
 var seenClients = {};
+var seenCount = 0;
 var liveClients = new Set();
+var LIVE_CLIENTS_MAX = 64; // client ids die with their tab: keep only the newest few in memory and in the cache
 function liveKey(id) { return new URL("__live/" + encodeURIComponent(id), self.registration.scope); }
 async function rememberClient(id) {
   if (!id) return;
+  liveClients.delete(id);
   liveClients.add(id);
-  try { var c = await caches.open(LIVE_CACHE); await c.put(liveKey(id), new Response("1")); } catch (e) {}
+  while (liveClients.size > LIVE_CLIENTS_MAX) liveClients.delete(liveClients.values().next().value);
+  try {
+    var c = await caches.open(LIVE_CACHE);
+    await c.put(liveKey(id), new Response("1"));
+    var ks = await c.keys(); // oldest first: drop the dead tabs' markers beyond the cap
+    for (var i = 0; i < ks.length - LIVE_CLIENTS_MAX; i++) await c.delete(ks[i]);
+  } catch (e) {}
 }
 async function isLiveClient(id) {
   if (!id) return false;
@@ -156,22 +165,52 @@ async function vaultHas(rel) {
 // Browsers stream video with many Range requests (head, then the moov tail, then seeks). The vault already holds the decrypted file,
 // so the cost is only how we slice it. Old code: response.arrayBuffer() of the WHOLE file (26.7 MB for the trailer) for every
 // request. Now: the file's Blob is taken once per worker life (single-flight: concurrent requests share one promise, so the body is
-// never read twice) and each Range is blob.slice(start, end + 1), a lazy view that costs microseconds. Small LRU so memory stays bounded.
-var mediaMemo = new Map();
-var MEDIA_MEMO_MAX = 4;
+// never read twice) and each Range is blob.slice(start, end + 1), a lazy view that costs microseconds.
+// iOS Safari (Jetsam reloads the whole page, which lands on the main menu) cannot afford resident blobs, so the memo is an LRU with THREE
+// hard caps: at most MEDIA_MEMO_MAX entries, at most MEDIA_MEMO_BYTES of blob bytes in total (oldest evicted first; the entry being
+// served is never evicted, so one big video can still seek), and a non-video file (audio / image / model) at or over
+// MEDIA_MEMO_NONVIDEO_MAX bytes is served once and never kept. Entries idle for MEDIA_MEMO_IDLE_MS are dropped on the next request
+// (no timers: an idle worker is stopped by the browser anyway). Only Range requests ever touch the memo; plain requests stream
+// straight from the Cache API and pin nothing.
+var mediaMemo = new Map(); // rel -> { p: Promise<{blob,type}|null>, size: bytes (0 until read), video: bool, at: last use ms }
+var MEDIA_MEMO_MAX = 3;
+var MEDIA_MEMO_BYTES = 48 * 1024 * 1024;
+var MEDIA_MEMO_NONVIDEO_MAX = 8 * 1024 * 1024;
+var MEDIA_MEMO_IDLE_MS = 30000;
+function memoBytes() { var n = 0; mediaMemo.forEach(function (e) { n += e.size; }); return n; }
+function trimMemo(keep) {
+  var now = Date.now();
+  mediaMemo.forEach(function (e, k) { if (k !== keep && now - e.at > MEDIA_MEMO_IDLE_MS) mediaMemo.delete(k); });
+  var total = memoBytes();
+  var it = mediaMemo.keys();
+  while ((mediaMemo.size > MEDIA_MEMO_MAX || total > MEDIA_MEMO_BYTES) && mediaMemo.size > 1) {
+    var k2 = it.next();
+    if (k2.done) break;
+    if (k2.value === keep) continue;
+    total -= mediaMemo.get(k2.value).size;
+    mediaMemo.delete(k2.value);
+  }
+}
+function isVideoType(t) { return /^video\//i.test(t || ""); }
 function mediaFor(rel) {
-  var p = mediaMemo.get(rel);
-  if (p) { mediaMemo.delete(rel); mediaMemo.set(rel, p); return p; }
-  p = (async function () {
+  var e = mediaMemo.get(rel);
+  if (e) { e.at = Date.now(); mediaMemo.delete(rel); mediaMemo.set(rel, e); trimMemo(rel); return e.p; }
+  e = { p: null, size: 0, video: /\.(mp4|m4v|mov|webm)$/i.test(rel), at: Date.now() };
+  e.p = (async function () {
     var hit = await vaultGet(rel);
     if (!hit) return null;
     var blob = await hit.blob();
-    return { blob: blob, type: hit.headers.get("Content-Type") || blob.type || "application/octet-stream" };
+    var type = hit.headers.get("Content-Type") || blob.type || "application/octet-stream";
+    e.size = blob.size || 0;
+    e.video = e.video || isVideoType(type);
+    if (!e.video && e.size >= MEDIA_MEMO_NONVIDEO_MAX && mediaMemo.get(rel) === e) mediaMemo.delete(rel); // served to the waiting requests, never pinned
+    else trimMemo(rel);
+    return { blob: blob, type: type };
   })();
-  mediaMemo.set(rel, p);
-  p.then(function (m) { if (!m) mediaMemo.delete(rel); }, function () { mediaMemo.delete(rel); });
-  while (mediaMemo.size > MEDIA_MEMO_MAX) mediaMemo.delete(mediaMemo.keys().next().value);
-  return p;
+  mediaMemo.set(rel, e);
+  e.p.then(function (m) { if (!m && mediaMemo.get(rel) === e) mediaMemo.delete(rel); }, function () { if (mediaMemo.get(rel) === e) mediaMemo.delete(rel); });
+  trimMemo(rel);
+  return e.p;
 }
 function parseRange(h, size) {
   var m = /^bytes=(\d*)-(\d*)$/.exec(String(h).trim());
@@ -237,7 +276,7 @@ async function handle(event, req, rel) {
   var ok = live;
   if (!ok && nav) ok = await rememberedUnlock();
   if (!ok && !nav) ok = await isLiveClient(event.clientId);
-  if (live && event.clientId && !seenClients[event.clientId]) { seenClients[event.clientId] = 1; await rememberClient(event.clientId); } // no resultingClientId (older Safari)
+  if (live && event.clientId && !seenClients[event.clientId]) { if (++seenCount > 256) { seenClients = {}; seenCount = 1; } seenClients[event.clientId] = 1; await rememberClient(event.clientId); } // no resultingClientId (older Safari)
   var hit = await fromVault(req, rel, ok);
   if (hit) { if (nav) await rememberClient(event.resultingClientId); return hit; }
   if (nav) {
