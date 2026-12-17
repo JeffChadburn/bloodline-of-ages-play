@@ -1,9 +1,9 @@
-// Service worker template for the password-gated play site (tools/encrypt-play.mjs fills in 20aa52de323f740a and 002e8f30dbdd3e8f).
+// Service worker template for the password-gated play site (tools/encrypt-play.mjs fills in 81f2a01328ac49b4 and 002e8f30dbdd3e8f).
 // AOTT-162: one vault per key ("v-" + VAULT_ID, stable across deploys); the vault is current for this build when __unlock_complete holds
 // BUILD_ID. A file of a pack the gate skipped (desktop-only media on a phone) is fetched, decrypted and stored on demand.
 // Plain ES5-style JS so it runs on every browser the game supports. Public file: no game names or paths in here.
 var live = false;
-var BUILD_ID = "20aa52de323f740a";
+var BUILD_ID = "81f2a01328ac49b4";
 var VAULT_ID = "002e8f30dbdd3e8f";
 var memKey = null; // raw AES key bytes from the gate (memory only; lost when the browser stops the worker)
 var lockedByMessage = false;
