@@ -1,7 +1,7 @@
-// Service worker template for the password-gated play site (tools/encrypt-play.mjs fills in e5f2e34325b0cff8).
+// Service worker template for the password-gated play site (tools/encrypt-play.mjs fills in 1daeb395216d7569).
 // Plain ES5-style JS so it runs on every browser the game supports. Public file: no game names or paths in here.
 var live = false;
-var BUILD_ID = "e5f2e34325b0cff8";
+var BUILD_ID = "1daeb395216d7569";
 var lockedByMessage = false;
 self.addEventListener("install", function (e) { self.skipWaiting(); });
 self.addEventListener("activate", function (e) {
