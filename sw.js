@@ -1,7 +1,11 @@
-// Service worker template for the password-gated play site (tools/encrypt-play.mjs fills in 1daeb395216d7569).
+// Service worker template for the password-gated play site (tools/encrypt-play.mjs fills in 0553a650a629c52d and 4886327a605e3ba9).
+// AOTT-162: one vault per key ("v-" + VAULT_ID, stable across deploys); the vault is current for this build when __unlock_complete holds
+// BUILD_ID. A file of a pack the gate skipped (desktop-only media on a phone) is fetched, decrypted and stored on demand.
 // Plain ES5-style JS so it runs on every browser the game supports. Public file: no game names or paths in here.
 var live = false;
-var BUILD_ID = "1daeb395216d7569";
+var BUILD_ID = "0553a650a629c52d";
+var VAULT_ID = "4886327a605e3ba9";
+var memKey = null; // raw AES key bytes from the gate (memory only; lost when the browser stops the worker)
 var lockedByMessage = false;
 self.addEventListener("install", function (e) { self.skipWaiting(); });
 self.addEventListener("activate", function (e) {
@@ -13,7 +17,7 @@ self.addEventListener("activate", function (e) {
       var names = await caches.keys();
       await Promise.all(names.map(function (n) {
         if (n.indexOf("enc-") === 0) return caches.delete(n);
-        if (BUILD_ID && n.indexOf("v-") === 0 && n !== "v-" + BUILD_ID) return caches.delete(n);
+        if (VAULT_ID && n.indexOf("v-") === 0 && n !== "v-" + VAULT_ID) return caches.delete(n); // other keys' vaults (old password / old format)
       }));
     } catch (err) {}
   })());
@@ -25,6 +29,8 @@ self.addEventListener("message", function (e) {
     live = true;
     lockedByMessage = false;
     vaultP = null;
+    idxP = null;
+    if (d.k) memKey = d.k;
     mediaMemo.clear();
     if (e.ports && e.ports[0]) e.ports[0].postMessage({ ok: 1 });
   }
@@ -33,6 +39,8 @@ self.addEventListener("message", function (e) {
     lockedByMessage = true;
     remembered = false;
     vaultP = null;
+    idxP = null;
+    memKey = null;
     mediaMemo.clear();
     caches.delete(LIVE_CACHE).catch(function () {});
     liveClients.clear();
@@ -98,8 +106,8 @@ async function rememberedUnlock() {
   if (lockedByMessage || !BUILD_ID) return false;
   try {
     var rec = await idbCur();
-    if (!rec || rec.id !== BUILD_ID || !rec.k) return false;
-    if (!(await vaultHas("__unlock_complete"))) return false;
+    if (!rec || rec.kid !== VAULT_ID || !rec.k) return false;
+    if (!(await vaultCurrent())) return false;
     remembered = true;
     live = true;
     return true;
@@ -120,6 +128,7 @@ function isReserved(rel) {
   if (!rel) return false;
   if (rel === "sw.js" || rel === "m.json" || rel === "robots.txt") return true;
   if (rel.indexOf("c/") === 0) return true;
+  if (rel.indexOf("__") === 0) return true; // vault bookkeeping (__unlock_complete, __idx, __pack/...) is never served
   return false;
 }
 
@@ -143,7 +152,7 @@ function notFound() {
 // requests quadratic. The key is built from the path only, so a ?v=1 query still finds the same entry.
 var vaultP = null;
 function vault() {
-  if (!vaultP) vaultP = caches.open("v-" + BUILD_ID);
+  if (!vaultP) vaultP = caches.open("v-" + VAULT_ID);
   return vaultP;
 }
 async function vaultGet(rel) {
@@ -153,12 +162,83 @@ async function vaultGet(rel) {
   if (!hit && rel.endsWith("/")) hit = await c.match(new URL("index.html", self.registration.scope).href);
   return hit || null;
 }
-async function vaultHas(rel) {
+async function vaultCurrent() {
   try {
-    if (!(await caches.has("v-" + BUILD_ID))) return false;
+    if (!(await caches.has("v-" + VAULT_ID))) return false;
     var c = await vault();
-    return !!(await c.match(new URL(rel, self.registration.scope).href));
+    var hit = await c.match(new URL("__unlock_complete", self.registration.scope).href);
+    return !!hit && (await hit.text()) === BUILD_ID;
   } catch (e) { return false; }
+}
+
+// ---- on-demand packs ----------------------------------------------------------------------------------------------------
+// The gate stores the decrypted pack index (__idx) in the vault. A request for a file the vault lacks (a desktop-only pack a phone
+// skipped) fetches that pack's content-addressed chunks, decrypts them with the key (memory, or the remembered key for this vault),
+// stores every file of the pack plus its __pack marker, then serves the file. Single-flight per pack.
+var idxP = null;
+var packJobs = {};
+function loadIdx() {
+  if (!idxP) idxP = (async function () {
+    try {
+      var c = await vault();
+      var hit = await c.match(new URL("__idx", self.registration.scope).href);
+      if (!hit) return null;
+      var idx = JSON.parse(await hit.text()), byRel = {};
+      for (var i = 0; i < idx.packs.length; i++) for (var j = 0; j < idx.packs[i].files.length; j++) byRel[idx.packs[i].files[j][0]] = idx.packs[i];
+      return { idx: idx, byRel: byRel };
+    } catch (e) { return null; }
+  })();
+  return idxP;
+}
+async function packKey() {
+  var raw = memKey;
+  if (!raw) { try { var rec = await idbCur(); if (rec && rec.kid === VAULT_ID && rec.k) raw = rec.k; } catch (e) { raw = null; } }
+  if (!raw) return null;
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["decrypt"]);
+}
+function b64u8(s) { var bin = atob(s), u = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; }
+function parseArchive(u8) {
+  var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), magic = "STGVLT01", out = [], off = 16, dec = new TextDecoder();
+  for (var m = 0; m < 8; m++) if (u8[m] !== magic.charCodeAt(m)) throw new Error("x");
+  if (dv.getUint32(8, true) !== 1) throw new Error("x");
+  var n = dv.getUint32(12, true);
+  for (var i = 0; i < n; i++) {
+    var pl = dv.getUint32(off, true), ml = dv.getUint32(off + 4, true), dl = dv.getUint32(off + 8, true); off += 12;
+    var rel = dec.decode(u8.subarray(off, off + pl)); off += pl;
+    var mime = dec.decode(u8.subarray(off, off + ml)); off += ml;
+    out.push({ rel: rel, mime: mime, data: u8.slice(off, off + dl) }); off += dl;
+  }
+  return out;
+}
+async function installPack(p) {
+  if (packJobs[p.h]) return packJobs[p.h];
+  packJobs[p.h] = (async function () {
+    var key = await packKey(); if (!key) return false;
+    var parts = [], total = 0;
+    for (var i = 0; i < p.s.length; i++) {
+      var res = await fetch(new URL(p.s[i][0], self.registration.scope).href, { cache: "default" });
+      if (!res.ok) return false;
+      var plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64u8(p.s[i][1]) }, key, await res.arrayBuffer()));
+      parts.push(plain); total += plain.length;
+    }
+    var all = new Uint8Array(total), off = 0;
+    for (var k = 0; k < parts.length; k++) { all.set(parts[k], off); off += parts[k].length; }
+    if (p.z) all = new Uint8Array(await new Response(new Blob([all]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+    var c = await vault(), files = parseArchive(all);
+    for (var f = 0; f < files.length; f++) {
+      await c.put(new URL(files[f].rel, self.registration.scope).href, new Response(files[f].data, { headers: { "Content-Type": files[f].mime || "application/octet-stream", "Cache-Control": "no-store", "Accept-Ranges": "bytes" } }));
+    }
+    await c.put(new URL("__pack/" + p.h, self.registration.scope).href, new Response(String(p.h), { headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" } }));
+    return true;
+  })().catch(function () { return false; }).then(function (okd) { delete packJobs[p.h]; return okd; });
+  return packJobs[p.h];
+}
+async function lazyFile(rel) {
+  if (!rel || rel.endsWith("/")) return false;
+  var x = await loadIdx(); if (!x) return false;
+  var d = rel; try { d = decodeURIComponent(rel); } catch (e) {}
+  var p = x.byRel[d] || x.byRel[rel]; if (!p) return false;
+  return installPack(p);
 }
 
 // ---- Range serving ------------------------------------------------------------------------------------------------------
@@ -251,6 +331,12 @@ async function serveRange(req, rel) {
 
 async function fromVault(req, rel, ok) {
   if (!ok) return null;
+  var hit = await fromVault0(req, rel);
+  if (hit) return hit;
+  if (await lazyFile(rel)) { mediaMemo.delete(rel); return fromVault0(req, rel); }
+  return null;
+}
+async function fromVault0(req, rel) {
   if (req.headers.has("Range")) {
     var ranged = await serveRange(req, rel);
     if (ranged) return ranged;

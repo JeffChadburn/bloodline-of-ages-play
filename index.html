@@ -50,7 +50,7 @@
   var remEl = document.getElementById("r");
   var btn = document.getElementById("b");
   var busy = false;
-  var GATE_ID = "1daeb395216d7569";
+  var GATE_ID = "0553a650a629c52d";
   var reloading = false;
 
   // A room link (?room=CODE#k=SECRET) opened here must survive the unlock and the service-worker reload. Keep the room code (10 letters)
@@ -180,11 +180,18 @@
     return new URL(rel, new URL("./", location.href));
   }
 
-  async function vaultComplete(id) {
+  // Incremental vault (AOTT-162). One decrypted vault per key ("v-" + man.kid, stable across deploys: the salt is stable, so the key and
+  // "Remember on this device" survive a deploy). m.json points at an encrypted index of content-addressed packs; a deploy only downloads
+  // the packs this device does not hold yet, then evicts files / pack markers the new build no longer references.
+  function vaultName(man) { return "v-" + man.kid; }
+  function urlOf(k) { return typeof k === "string" ? k : (k && k.url) || String(k); }
+
+  async function vaultComplete(man) {
     try {
-      var cache = await caches.open("v-" + id);
+      var cache = await caches.open(vaultName(man));
       var hit = await cache.match(scopeUrl("__unlock_complete"));
       if (!hit) return false;
+      if ((await hit.text()) !== String(man.id)) return false;
       var idx = await cache.match(scopeUrl("index.html"));
       return !!idx;
     } catch (e) {
@@ -192,17 +199,18 @@
     }
   }
 
-  async function markVaultComplete(id) {
-    var cache = await caches.open("v-" + id);
-    await cache.put(scopeUrl("__unlock_complete"), new Response(String(id), {
+  async function markVaultComplete(man) {
+    var cache = await caches.open(vaultName(man));
+    await cache.put(scopeUrl("__unlock_complete"), new Response(String(man.id), {
       headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" }
     }));
   }
 
-  async function dropStaleCaches(keepId) {
+  async function dropStaleCaches(man) {
     var names = await caches.keys();
+    var keep = vaultName(man);
     var drop = names.filter(function (n) {
-      if (n.indexOf("v-") === 0) return n !== "v-" + keepId;
+      if (n.indexOf("v-") === 0) return n !== keep;
       if (n.indexOf("enc-") === 0) return true;
       return false;
     });
@@ -236,13 +244,14 @@
     if (!navigator.serviceWorker.controller) throw new Error("x");
   }
 
-  async function goLiveAndReload(id) {
-    sessionStorage.setItem("u", id);
+  // rawKey (optional): the worker keeps it in memory only, to fetch a skipped desktop-only pack on demand.
+  async function goLiveAndReload(man, rawKey) {
+    sessionStorage.setItem("u", man.id);
     var last = null;
     for (var attempt = 0; attempt < 3; attempt++) {
       try {
         await ensureWorker();
-        await postSW({ t: "unlock" });
+        await postSW(rawKey ? { t: "unlock", k: rawKey } : { t: "unlock" });
         if (reloading) return;
         reloading = true;
         location.reload();
@@ -270,14 +279,14 @@
     throw last || new Error("load");
   }
 
-  // Streaming download: reports bytes as they arrive so progress moves from the first byte.
-  // cache: "no-store" plus the build id in the URL means an old build's chunk can never be reused.
+  // Streaming download: reports bytes as they arrive so progress moves from the first byte. Chunk URLs are content-addressed (the
+  // ciphertext's own hash), so an unchanged chunk keeps its URL across deploys and any cached copy is the right bytes (GCM checks them).
   async function fetchChunkStream(url, onBytes) {
     var last = null;
     for (var attempt = 0; attempt < 4; attempt++) {
       var got = 0;
       try {
-        var res = await fetch(url, { cache: "no-store" });
+        var res = await fetch(url, { cache: "default" });
         if (!res.ok) throw new Error("load");
         if (!res.body || !res.body.getReader) {
           var whole = await res.arrayBuffer();
@@ -306,31 +315,48 @@
     throw last || new Error("load");
   }
 
-  async function loadEncryptedChunk(man, index, onBytes) {
-    var ch = man.chunks[index];
-    return fetchChunkStream("./" + ch.u, onBytes);
+  function concatAll(list) {
+    var n = 0, i;
+    for (i = 0; i < list.length; i++) n += list[i].length;
+    var out = new Uint8Array(n), off = 0;
+    for (i = 0; i < list.length; i++) { out.set(list[i], off); off += list[i].length; }
+    return out;
   }
 
-  // Instant password check: a tiny AES-GCM blob under the same key (man.chk) so a wrong password fails before any 6 MB chunk is
-  // downloaded. Older manifests without chk fall back to decrypting chunk 0.
+  async function gunzipBytes(u8) {
+    var stream = new Blob([u8]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  async function loadIndex(key, man) {
+    var blob = await fetchChunkStream("./" + man.idx.u);
+    var plain = new Uint8Array(await decryptChunk(key, b64(man.idx.iv), blob));
+    return JSON.parse(new TextDecoder().decode(await gunzipBytes(plain)));
+  }
+
+  // Instant password check: a tiny AES-GCM blob under the same key (man.chk), so a wrong password fails before any chunk is downloaded.
   async function verifyKey(key, man) {
-    if (man.chk && man.chk.iv && man.chk.b) {
-      await decryptChunk(key, b64(man.chk.iv), b64(man.chk.b));
-      return;
-    }
-    var blob = await loadEncryptedChunk(man, 0);
-    await decryptChunk(key, b64(man.chunks[0].iv), blob);
+    await decryptChunk(key, b64(man.chk.iv), b64(man.chk.b));
   }
 
   async function rememberKey(key, man, remember) {
     if (remember) {
       try {
         var raw = await crypto.subtle.exportKey("raw", key);
-        await idbSet("cur", { id: man.id, k: raw });
+        await idbSet("cur", { kid: man.kid, id: man.id, k: raw });
       } catch (e) {}
     } else {
       try { await idbDel("cur"); } catch (e) {}
     }
+  }
+
+  // Phones (iPhone / iPad Safari) play the .m4a twins and the _Phone cutscenes, never the .ogg files or the desktop cutscenes: those packs
+  // (class "d") are skipped here and only fetched by the worker if something ever asks for one.
+  function isPhoneProfile() {
+    try {
+      var ua = String(navigator.userAgent || "");
+      return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1);
+    } catch (e) { return false; }
   }
 
   function ByteQueue() {
@@ -372,34 +398,74 @@
   ByteQueue.prototype.take = function (n) {
     var out = this.peek(n);
     if (!out) return null;
-    // peek may return a view; copy only if we are about to drop overlapping storage.
     var copy = new Uint8Array(out.length);
     copy.set(out);
     this.drop(n);
     return copy;
   };
 
-  async function streamToVault(key, man) {
+  // One pack's plaintext is a STGVLT01 archive (path, mime, bytes per file), parsed as its decrypted segments arrive.
+  function ArchiveParser(onFile) {
+    this.q = new ByteQueue();
+    this.headerDone = false;
+    this.expected = 0;
+    this.seen = 0;
+    this.st = null;
+    this.onFile = onFile;
+    this.dec = new TextDecoder();
+  }
+  ArchiveParser.prototype.push = async function (u8) {
+    this.q.push(u8);
+    var q = this.q;
+    if (!this.headerDone) {
+      if (q.size < 16) return;
+      var header = q.peek(16);
+      var expect = [83, 84, 71, 86, 76, 84, 48, 49];
+      for (var i = 0; i < 8; i++) if (header[i] !== expect[i]) throw new Error("x");
+      var hv = new DataView(header.buffer, header.byteOffset, header.byteLength);
+      if (u32(hv, 8) !== 1) throw new Error("x");
+      this.expected = u32(hv, 12);
+      this.headerDone = true;
+      q.drop(16);
+    }
+    while (this.seen < this.expected) {
+      if (!this.st) {
+        if (q.size < 12) break;
+        var lens = q.peek(12);
+        var lv = new DataView(lens.buffer, lens.byteOffset, lens.byteLength);
+        this.st = { pathLen: u32(lv, 0), mimeLen: u32(lv, 4), dataLen: u32(lv, 8) };
+        q.drop(12);
+      }
+      var need = this.st.pathLen + this.st.mimeLen + this.st.dataLen;
+      if (q.size < need) break;
+      var rel = this.dec.decode(q.take(this.st.pathLen));
+      var mime = this.dec.decode(q.take(this.st.mimeLen));
+      var data = q.take(this.st.dataLen);
+      this.st = null;
+      this.seen++;
+      await this.onFile(rel, mime, data);
+    }
+  };
+  ArchiveParser.prototype.complete = function () { return this.headerDone && this.seen === this.expected && !this.st && this.q.size === 0; };
+
+  async function syncVault(key, man) {
     setProgress(0);
-    try { await dropStaleCaches(man.id); } catch (e) {}
-    var cacheName = "v-" + man.id;
-    var cache = await caches.open(cacheName);
-    var existing = await cache.keys();
-    await Promise.all(existing.map(function (k) { return cache.delete(k); }));
-
-    var ds = new DecompressionStream("gzip");
-    var writer = ds.writable.getWriter();
-    var reader = ds.readable.getReader();
-
-    var q = new ByteQueue();
-    var headerDone = false;
-    var expectedFiles = 0;
-    var filesSeen = 0;
-    var fileState = null;
-    var dec = new TextDecoder();
-
+    try { await dropStaleCaches(man); } catch (e) {}
+    var idx = await loadIndex(key, man);
+    var cache = await caches.open(vaultName(man));
+    try { await cache.delete(scopeUrl("__unlock_complete")); } catch (e) {}
+    var phone = isPhoneProfile();
+    var have = new Set((await cache.keys()).map(urlOf));
+    var keepPacks = new Set(), need = [];
+    for (var pi = 0; pi < idx.packs.length; pi++) {
+      var pk = idx.packs[pi];
+      if (have.has(scopeUrl("__pack/" + pk.h).href)) keepPacks.add(pk.h); // already on this device from an earlier deploy: reused
+      else if (pk.c !== "d" || !phone) { need.push(pk); keepPacks.add(pk.h); }
+    }
+    var segs = [];
+    for (var ni = 0; ni < need.length; ni++) for (var si = 0; si < need[ni].s.length; si++) segs.push({ p: need[ni], i: si, last: si === need[ni].s.length - 1 });
     var totalCipher = 0;
-    for (var ci = 0; ci < man.chunks.length; ci++) totalCipher += man.chunks[ci].n || 0;
+    for (var ti = 0; ti < segs.length; ti++) totalCipher += segs[ti].p.s[segs[ti].i][2] || 0;
     var downloaded = 0;
 
     var puts = [];
@@ -420,69 +486,23 @@
       p.then(done, done);
       puts.push(p);
     }
-
-    async function drainParser() {
-      if (!headerDone) {
-        if (q.size < 16) return;
-        var header = q.peek(16);
-        var expect = [83, 84, 71, 86, 76, 84, 48, 49];
-        for (var i = 0; i < 8; i++) if (header[i] !== expect[i]) throw new Error("x");
-        var hv = new DataView(header.buffer, header.byteOffset, header.byteLength);
-        if (u32(hv, 8) !== 1) throw new Error("x");
-        expectedFiles = u32(hv, 12);
-        headerDone = true;
-        q.drop(16);
-      }
-      while (filesSeen < expectedFiles) {
-        if (!fileState) {
-          if (q.size < 12) break;
-          var lens = q.peek(12);
-          var lv = new DataView(lens.buffer, lens.byteOffset, lens.byteLength);
-          fileState = {
-            pathLen: u32(lv, 0),
-            mimeLen: u32(lv, 4),
-            dataLen: u32(lv, 8)
-          };
-          q.drop(12);
-        }
-        var need = fileState.pathLen + fileState.mimeLen + fileState.dataLen;
-        if (q.size < need) break;
-        var rel = dec.decode(q.take(fileState.pathLen));
-        var mime = dec.decode(q.take(fileState.mimeLen));
-        var data = q.take(fileState.dataLen);
-        fileState = null;
-        filesSeen++;
-        putFile(rel, mime, data);
-        while (pendingBytes > PUT_BUDGET && activePuts.size) await Promise.race(Array.from(activePuts).map(function (q) { return q.then(null, function () {}); }));
-      }
+    async function onFile(rel, mime, data) {
+      putFile(rel, mime, data);
+      while (pendingBytes > PUT_BUDGET && activePuts.size) await Promise.race(Array.from(activePuts).map(function (q) { return q.then(null, function () {}); }));
     }
 
-    var readerError = null;
-    var readerTask = (async function () {
-      try {
-        while (true) {
-          var r = await reader.read();
-          if (r.done) break;
-          q.push(r.value);
-          await drainParser();
-        }
-        await drainParser();
-      } catch (e) {
-        readerError = e;
-      }
-    })();
-
-    var inflight = new Array(man.chunks.length);
+    var inflight = new Array(segs.length);
     var nextDownload = 0;
     var activeDownloads = 0;
     var DOWNLOAD_CONCURRENCY = 6;
     var DOWNLOAD_WINDOW = 10; // never run more than this many chunks ahead of the decrypt/unpack position (bounded memory)
     var consumed = 0;
     function pumpDownloads() {
-      while (activeDownloads < DOWNLOAD_CONCURRENCY && nextDownload < man.chunks.length && nextDownload < consumed + DOWNLOAD_WINDOW) {
+      while (activeDownloads < DOWNLOAD_CONCURRENCY && nextDownload < segs.length && nextDownload < consumed + DOWNLOAD_WINDOW) {
         (function (index) {
           activeDownloads++;
-          inflight[index] = loadEncryptedChunk(man, index, onBytes).then(function (blob) {
+          var sg = segs[index];
+          inflight[index] = fetchChunkStream("./" + sg.p.s[sg.i][0], onBytes).then(function (blob) {
             activeDownloads--;
             pumpDownloads();
             return blob;
@@ -490,6 +510,7 @@
             activeDownloads--;
             throw err;
           });
+          inflight[index].catch(function () {});
         })(nextDownload);
         nextDownload++;
       }
@@ -498,34 +519,64 @@
     function onBytes(delta) {
       downloaded += delta;
       if (downloaded < 0) downloaded = 0;
-      var pct = totalCipher ? Math.floor(90 * downloaded / totalCipher) : 0;
+      var pct = totalCipher ? Math.floor(90 * downloaded / totalCipher) : 90;
       if (pct !== lastShown) { lastShown = pct; setProgress(pct / 100); }
     }
     pumpDownloads();
 
-    for (var i = 0; i < man.chunks.length; i++) {
+    var parser = null, zparts = null;
+    for (var i = 0; i < segs.length; i++) {
+      var sg = segs[i];
       var blob = await inflight[i];
-      var plain = await decryptChunk(key, b64(man.chunks[i].iv), blob);
-      await writer.write(new Uint8Array(plain));
+      inflight[i] = null;
+      var plain = new Uint8Array(await decryptChunk(key, b64(sg.p.s[sg.i][1]), blob));
+      if (sg.i === 0) { parser = new ArchiveParser(onFile); zparts = []; }
+      if (sg.p.z) zparts.push(plain);
+      else await parser.push(plain);
       consumed = i + 1;
       pumpDownloads();
+      if (sg.last) {
+        if (sg.p.z) await parser.push(await gunzipBytes(concatAll(zparts)));
+        if (!parser.complete()) throw new Error("x");
+        await Promise.all(puts); // every file of the pack is stored before its marker says the pack is here
+        await cache.put(scopeUrl("__pack/" + sg.p.h), new Response(String(sg.p.h), { headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" } }));
+        parser = null;
+        zparts = null;
+      }
     }
-    await writer.close();
-    await readerTask;
-    if (readerError) throw readerError;
-    if (!headerDone || filesSeen !== expectedFiles || fileState) throw new Error("x");
     await Promise.all(puts);
-    await markVaultComplete(man.id);
+
+    // Evict only what this build no longer references: files of dropped packs and their markers. Every still-referenced pack stays.
+    var keepUrls = new Set();
+    for (var ki = 0; ki < idx.packs.length; ki++) {
+      if (!keepPacks.has(idx.packs[ki].h)) continue;
+      for (var fi = 0; fi < idx.packs[ki].files.length; fi++) keepUrls.add(scopeUrl(idx.packs[ki].files[fi][0]).href);
+    }
+    var markPrefix = scopeUrl("__pack/").href;
+    var keepMeta = {};
+    keepMeta[scopeUrl("__unlock_complete").href] = 1;
+    keepMeta[scopeUrl("__idx").href] = 1;
+    var dels = [];
+    have.forEach(function (u) {
+      if (keepMeta[u]) return;
+      if (u.indexOf(markPrefix) === 0) { if (!keepPacks.has(u.slice(markPrefix.length))) dels.push(cache.delete(u)); return; }
+      if (!keepUrls.has(u)) dels.push(cache.delete(u));
+    });
+    await Promise.all(dels);
+    await cache.put(scopeUrl("__idx"), new Response(JSON.stringify(idx), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } }));
+    await markVaultComplete(man);
     setProgress(1);
   }
 
   async function unlockWithKey(key, man, remember) {
-    // Verify first (instant with chk): a wrong password never starts the big download.
+    // Verify first (instant with chk): a wrong password never starts a download.
     await verifyKey(key, man);
-    if (await vaultComplete(man.id)) setStatus("Unlocking…");
-    else await streamToVault(key, man);
+    if (await vaultComplete(man)) setStatus("Unlocking…");
+    else await syncVault(key, man);
     await rememberKey(key, man, remember);
-    await goLiveAndReload(man.id);
+    var raw = null;
+    try { raw = await crypto.subtle.exportKey("raw", key); } catch (e) { raw = null; }
+    await goLiveAndReload(man, raw);
   }
 
   async function start(pass, remember) {
@@ -542,6 +593,8 @@
     }
   }
 
+  // "Remember on this device": the stored key is tied to the key id (stable across deploys), not to one build, so a new deploy unlocks
+  // without the password and only downloads the packs that changed.
   async function tryRemembered(man) {
     if (!man) {
       try { man = await loadManifest(); }
@@ -550,7 +603,7 @@
     var rec;
     try { rec = await idbGet("cur"); }
     catch (e) { return false; }
-    if (!rec || rec.id !== man.id || !rec.k) return false;
+    if (!rec || rec.kid !== man.kid || !rec.k) return false;
     setStatus("Unlocking…");
     btn.disabled = true;
     passEl.disabled = true;
@@ -561,7 +614,7 @@
       await unlockWithKey(key, man, true);
       return true;
     } catch (e) {
-      await idbDel("cur");
+      if (String(e && e.message) !== "load") await idbDel("cur");
       busy = false;
       btn.disabled = false;
       passEl.disabled = false;
@@ -604,17 +657,17 @@
         return;
       }
     }
-    try { await dropStaleCaches(man.id); } catch (e) {}
+    try { await dropStaleCaches(man); } catch (e) {}
     var sid = null;
     try { sid = sessionStorage.getItem("u"); } catch (e) {}
-    if (sid === man.id && await vaultComplete(man.id)) {
+    if (sid === man.id && await vaultComplete(man)) {
       setStatus("Unlocking…");
       btn.disabled = true;
       passEl.disabled = true;
       remEl.disabled = true;
       busy = true;
       try {
-        await goLiveAndReload(man.id);
+        await goLiveAndReload(man);
         return;
       } catch (e) {
         busy = false;
@@ -625,14 +678,14 @@
     }
     var rec = null;
     try { rec = await idbGet("cur"); } catch (e) {}
-    if (rec && rec.id === man.id && rec.k && await vaultComplete(man.id)) {
+    if (rec && rec.kid === man.kid && rec.k && await vaultComplete(man)) {
       setStatus("Unlocking…");
       btn.disabled = true;
       passEl.disabled = true;
       remEl.disabled = true;
       busy = true;
       try {
-        await goLiveAndReload(man.id);
+        await goLiveAndReload(man);
         return;
       } catch (e) {
         busy = false;
@@ -643,6 +696,7 @@
     }
     await tryRemembered(man);
   }
+
   boot();
 })();
 </script>
